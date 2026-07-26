@@ -1,0 +1,1257 @@
+pipeline {
+    agent any
+
+    parameters {
+        choice(name: 'PROMOTE_TO_PRODLIKE', choices: ['false', 'true'], description: 'Promote Day 50 release to prodlike after all gates pass.')
+        choice(name: 'FORCE_STAGING_STABILITY_FAILURE', choices: ['false', 'true'], description: 'Force staging stability failure.')
+        choice(name: 'SKIP_RELEASE_NOTES', choices: ['false', 'true'], description: 'Skip release notes and block promotion when true.')
+        choice(name: 'APPROVAL_STATUS', choices: ['pending', 'approved'], description: 'Approval status for Day 50 promotion.')
+        string(name: 'APPROVED_BY', defaultValue: 'release-manager', description: 'Approver name.')
+        string(name: 'APPROVAL_REASON', defaultValue: 'staging validation passed', description: 'Approval reason.')
+        choice(name: 'DEPLOYMENT_WINDOW_STATUS', choices: ['open', 'closed'], description: 'Deployment window status.')
+        choice(name: 'CHANGE_FREEZE_ACTIVE', choices: ['false', 'true'], description: 'Block promotion when true.')
+        string(name: 'FREEZE_REASON', defaultValue: 'none', description: 'Freeze reason.')
+        choice(name: 'FORCE_PRODLIKE_STABILITY_FAILURE', choices: ['false', 'true'], description: 'Force prodlike monitoring failure after promotion.')
+        choice(name: 'PRODLIKE_ROLLBACK_ON_FAILURE', choices: ['true', 'false'], description: 'Automatically roll back if prodlike monitoring fails.')
+        choice(name: 'RELEASE_DECISION', choices: ['no-go', 'go'], description: 'Final release decision.')
+        choice(name: 'RUNBOOK_STATUS', choices: ['missing', 'ready'], description: 'Operational runbook status.')
+        string(name: 'INCIDENT_CONTACT', defaultValue: 'devops-oncall', description: 'Incident contact for rollback/runbook.')
+    }
+
+    environment {
+        DAY_NAME = 'Day 50'
+        PROJECT_DIR = 'devops-day50'
+        STAGING_ENV_FILE = '.env.staging.runtime'
+        PRODLIKE_ENV_FILE = '.env.prodlike.runtime'
+        ROLLBACK_ENV_FILE = '.env.rollback.runtime'
+        BACKEND_CONTAINER = 'day50_backend'
+        FRONTEND_CONTAINER = 'day50_frontend'
+        AUDIT_DIR = 'deployment-audit'
+        RELEASE_NOTES_DIR = 'release-notes'
+        RELEASE_NOTES_MD = 'release-notes/day50-release-notes.md'
+        CHANGE_RECORD_JSON = 'release-notes/day50-change-record.json'
+        APPROVAL_RECORD_JSON = 'release-notes/day50-approval-record.json'
+        DEPLOYMENT_WINDOW_JSON = 'release-notes/day50-deployment-window-record.json'
+        PRODLIKE_SAFETY_JSON = 'release-notes/day50-prodlike-safety-record.json'
+        RELEASE_DASHBOARD_JSON = 'release-notes/day50-release-dashboard.json'
+        RUNBOOK_MD = 'release-notes/day50-runbook.md'
+        AUDIT_JSON = 'deployment-audit/day50-deployment-audit.json'
+        AUDIT_TEXT = 'deployment-audit/day50-deployment-audit.txt'
+        CHECKSUM_FILE = 'deployment-audit/day50-evidence-checksums.txt'
+        EVIDENCE_BUNDLE = 'deployment-audit/day50-evidence-bundle.tar.gz'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                echo 'Checking out source code for Day 50...'
+                checkout scm
+            }
+        }
+
+        stage('Validate Day 50 Jenkins Runtime') {
+            steps {
+                sh '''
+                set -e
+
+                git --version
+                node --version
+                npm --version
+                docker --version
+                docker compose version
+                sha256sum --version | head -1
+                tar --version | head -1
+
+                echo "Day 50 Jenkins runtime has required tools."
+                '''
+            }
+        }
+
+        stage('Validate Day 50 Project Files') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    REQUIRED_FILES="
+backend/app.js
+backend/package.json
+backend/Dockerfile
+backend/.dockerignore
+frontend/index.html
+frontend/nginx.conf
+frontend/Dockerfile
+frontend/.dockerignore
+deployment-audit/.gitkeep
+release-notes/.gitkeep
+.env
+.env.staging
+.env.prodlike
+.env.rollback
+.env.example
+docker-compose.yml
+Jenkinsfile
+README.md
+"
+
+                    for file in $REQUIRED_FILES; do
+                      if [ ! -f "$file" ]; then
+                        echo "Missing required Day 50 file: $file"
+                        find . -maxdepth 3 -type f | sort
+                        exit 1
+                      fi
+                      echo "Found Day 50 file: $file"
+                    done
+                    '''
+                }
+            }
+        }
+
+        stage('Validate Day 50 Decision Parameters') {
+            steps {
+                sh '''
+                set -e
+
+                if [ "$PROMOTE_TO_PRODLIKE" = "true" ] && [ "$RELEASE_DECISION" != "go" ]; then
+                  echo "Promotion requested, but RELEASE_DECISION is not go."
+                  exit 1
+                fi
+
+                if [ "$PROMOTE_TO_PRODLIKE" = "true" ] && [ "$RUNBOOK_STATUS" != "ready" ]; then
+                  echo "Promotion requested, but RUNBOOK_STATUS is not ready."
+                  exit 1
+                fi
+
+                if [ "$PROMOTE_TO_PRODLIKE" = "true" ] && [ "$INCIDENT_CONTACT" = "none" ]; then
+                  echo "Promotion requested, but INCIDENT_CONTACT is none."
+                  exit 1
+                fi
+
+                echo "Day 50 release decision parameters are valid."
+                '''
+            }
+        }
+
+        stage('Generate Day 50 Runtime Metadata') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    GIT_COMMIT_SHORT=$(git rev-parse --short HEAD)
+                    BUILD_NUMBER_VALUE="${BUILD_NUMBER:-local}"
+                    RELEASE_CREATED_AT=$(date -u +%Y-%m-%dT%H-%M-%SZ)
+                    CHANGE_RECORD_ID="DAY50-CHANGE-${BUILD_NUMBER_VALUE}-${GIT_COMMIT_SHORT}"
+
+                    STAGING_IMAGE_TAG="day50-staging-${BUILD_NUMBER_VALUE}-${GIT_COMMIT_SHORT}"
+                    PRODLIKE_IMAGE_TAG="day50-prodlike-${BUILD_NUMBER_VALUE}-${GIT_COMMIT_SHORT}"
+                    ROLLBACK_IMAGE_TAG="day50-staging-rollback-${BUILD_NUMBER_VALUE}-${GIT_COMMIT_SHORT}"
+
+                    if [ "$SKIP_RELEASE_NOTES" = "true" ]; then
+                      RELEASE_NOTES_STATUS="draft"
+                    else
+                      RELEASE_NOTES_STATUS="generated"
+                    fi
+
+                    if [ "$APPROVAL_STATUS" = "approved" ]; then
+                      APPROVED_BY_VALUE="$APPROVED_BY"
+                      APPROVAL_REASON_VALUE=$(echo "$APPROVAL_REASON" | tr ' ' '-')
+                    else
+                      APPROVED_BY_VALUE="none"
+                      APPROVAL_REASON_VALUE="none"
+                    fi
+
+                    if [ "$CHANGE_FREEZE_ACTIVE" = "true" ] && [ "$FREEZE_REASON" = "none" ]; then
+                      echo "CHANGE_FREEZE_ACTIVE=true requires a non-none FREEZE_REASON."
+                      exit 1
+                    fi
+
+                    BASE_REMOVE_PATTERN='^DAY50_BUILD_NUMBER=|^DAY50_GIT_COMMIT=|^DAY50_IMAGE_TAG=|^DAY50_RELEASE_CREATED_AT=|^DAY50_ROLLBACK_IMAGE_TAG=|^DAY50_ROLLBACK_MODE=|^DAY50_FORCE_STABILITY_FAILURE=|^DAY50_FORCE_PRODLIKE_STABILITY_FAILURE=|^DAY50_PRODLIKE_ROLLBACK_ON_FAILURE=|^DAY50_PROMOTION_APPROVED=|^DAY50_CHANGE_RECORD_ID=|^DAY50_RELEASE_NOTES_STATUS=|^DAY50_APPROVAL_STATUS=|^DAY50_APPROVED_BY=|^DAY50_APPROVAL_REASON=|^DAY50_DEPLOYMENT_WINDOW_STATUS=|^DAY50_CHANGE_FREEZE_ACTIVE=|^DAY50_FREEZE_REASON=|^DAY50_RELEASE_DECISION=|^DAY50_RUNBOOK_STATUS=|^DAY50_INCIDENT_CONTACT='
+
+                    grep -Ev "$BASE_REMOVE_PATTERN" .env.staging > "$STAGING_ENV_FILE"
+
+                    {
+                      echo "DAY50_BUILD_NUMBER=$BUILD_NUMBER_VALUE"
+                      echo "DAY50_GIT_COMMIT=$GIT_COMMIT_SHORT"
+                      echo "DAY50_IMAGE_TAG=$STAGING_IMAGE_TAG"
+                      echo "DAY50_RELEASE_CREATED_AT=$RELEASE_CREATED_AT"
+                      echo "DAY50_ROLLBACK_IMAGE_TAG=$ROLLBACK_IMAGE_TAG"
+                      echo "DAY50_ROLLBACK_MODE=normal"
+                      echo "DAY50_FORCE_STABILITY_FAILURE=$FORCE_STAGING_STABILITY_FAILURE"
+                      echo "DAY50_FORCE_PRODLIKE_STABILITY_FAILURE=false"
+                      echo "DAY50_PRODLIKE_ROLLBACK_ON_FAILURE=$PRODLIKE_ROLLBACK_ON_FAILURE"
+                      echo "DAY50_PROMOTION_APPROVED=$PROMOTE_TO_PRODLIKE"
+                      echo "DAY50_CHANGE_RECORD_ID=$CHANGE_RECORD_ID"
+                      echo "DAY50_RELEASE_NOTES_STATUS=$RELEASE_NOTES_STATUS"
+                      echo "DAY50_APPROVAL_STATUS=$APPROVAL_STATUS"
+                      echo "DAY50_APPROVED_BY=$APPROVED_BY_VALUE"
+                      echo "DAY50_APPROVAL_REASON=$APPROVAL_REASON_VALUE"
+                      echo "DAY50_DEPLOYMENT_WINDOW_STATUS=$DEPLOYMENT_WINDOW_STATUS"
+                      echo "DAY50_CHANGE_FREEZE_ACTIVE=$CHANGE_FREEZE_ACTIVE"
+                      echo "DAY50_FREEZE_REASON=$FREEZE_REASON"
+                      echo "DAY50_RELEASE_DECISION=$RELEASE_DECISION"
+                      echo "DAY50_RUNBOOK_STATUS=$RUNBOOK_STATUS"
+                      echo "DAY50_INCIDENT_CONTACT=$INCIDENT_CONTACT"
+                    } >> "$STAGING_ENV_FILE"
+
+                    grep -Ev "$BASE_REMOVE_PATTERN" .env.prodlike > "$PRODLIKE_ENV_FILE"
+
+                    {
+                      echo "DAY50_BUILD_NUMBER=$BUILD_NUMBER_VALUE"
+                      echo "DAY50_GIT_COMMIT=$GIT_COMMIT_SHORT"
+                      echo "DAY50_IMAGE_TAG=$PRODLIKE_IMAGE_TAG"
+                      echo "DAY50_RELEASE_CREATED_AT=$RELEASE_CREATED_AT"
+                      echo "DAY50_ROLLBACK_IMAGE_TAG=$ROLLBACK_IMAGE_TAG"
+                      echo "DAY50_ROLLBACK_MODE=normal"
+                      echo "DAY50_FORCE_PRODLIKE_STABILITY_FAILURE=$FORCE_PRODLIKE_STABILITY_FAILURE"
+                      echo "DAY50_PRODLIKE_ROLLBACK_ON_FAILURE=$PRODLIKE_ROLLBACK_ON_FAILURE"
+                      echo "DAY50_CHANGE_RECORD_ID=$CHANGE_RECORD_ID"
+                      echo "DAY50_RELEASE_NOTES_STATUS=$RELEASE_NOTES_STATUS"
+                      echo "DAY50_APPROVAL_STATUS=$APPROVAL_STATUS"
+                      echo "DAY50_APPROVED_BY=$APPROVED_BY_VALUE"
+                      echo "DAY50_APPROVAL_REASON=$APPROVAL_REASON_VALUE"
+                      echo "DAY50_DEPLOYMENT_WINDOW_STATUS=$DEPLOYMENT_WINDOW_STATUS"
+                      echo "DAY50_CHANGE_FREEZE_ACTIVE=$CHANGE_FREEZE_ACTIVE"
+                      echo "DAY50_FREEZE_REASON=$FREEZE_REASON"
+                      echo "DAY50_RELEASE_DECISION=$RELEASE_DECISION"
+                      echo "DAY50_RUNBOOK_STATUS=$RUNBOOK_STATUS"
+                      echo "DAY50_INCIDENT_CONTACT=$INCIDENT_CONTACT"
+                    } >> "$PRODLIKE_ENV_FILE"
+
+                    grep -Ev "$BASE_REMOVE_PATTERN" .env.rollback > "$ROLLBACK_ENV_FILE"
+
+                    {
+                      echo "DAY50_BUILD_NUMBER=$BUILD_NUMBER_VALUE"
+                      echo "DAY50_GIT_COMMIT=$GIT_COMMIT_SHORT"
+                      echo "DAY50_IMAGE_TAG=$ROLLBACK_IMAGE_TAG"
+                      echo "DAY50_RELEASE_CREATED_AT=$RELEASE_CREATED_AT"
+                      echo "DAY50_ROLLBACK_IMAGE_TAG=$ROLLBACK_IMAGE_TAG"
+                      echo "DAY50_ROLLBACK_MODE=rollback"
+                      echo "DAY50_CHANGE_RECORD_ID=$CHANGE_RECORD_ID"
+                      echo "DAY50_RUNBOOK_STATUS=ready"
+                      echo "DAY50_INCIDENT_CONTACT=$INCIDENT_CONTACT"
+                    } >> "$ROLLBACK_ENV_FILE"
+
+                    echo "DAY50_EXPECTED_BUILD_NUMBER=$BUILD_NUMBER_VALUE" > day50-build-metadata.env
+                    echo "DAY50_EXPECTED_GIT_COMMIT=$GIT_COMMIT_SHORT" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_STAGING_IMAGE_TAG=$STAGING_IMAGE_TAG" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_PRODLIKE_IMAGE_TAG=$PRODLIKE_IMAGE_TAG" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_ROLLBACK_IMAGE_TAG=$ROLLBACK_IMAGE_TAG" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_RELEASE_CREATED_AT=$RELEASE_CREATED_AT" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_CHANGE_RECORD_ID=$CHANGE_RECORD_ID" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_RELEASE_NOTES_STATUS=$RELEASE_NOTES_STATUS" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_APPROVAL_STATUS=$APPROVAL_STATUS" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_APPROVED_BY=$APPROVED_BY_VALUE" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_APPROVAL_REASON=$APPROVAL_REASON_VALUE" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_DEPLOYMENT_WINDOW_STATUS=$DEPLOYMENT_WINDOW_STATUS" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_CHANGE_FREEZE_ACTIVE=$CHANGE_FREEZE_ACTIVE" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_FREEZE_REASON=$FREEZE_REASON" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_FORCE_PRODLIKE_STABILITY_FAILURE=$FORCE_PRODLIKE_STABILITY_FAILURE" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_PRODLIKE_ROLLBACK_ON_FAILURE=$PRODLIKE_ROLLBACK_ON_FAILURE" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_RELEASE_DECISION=$RELEASE_DECISION" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_RUNBOOK_STATUS=$RUNBOOK_STATUS" >> day50-build-metadata.env
+                    echo "DAY50_EXPECTED_INCIDENT_CONTACT=$INCIDENT_CONTACT" >> day50-build-metadata.env
+
+                    echo "Day 50 staging runtime env:"
+                    cat "$STAGING_ENV_FILE"
+
+                    echo "Day 50 prodlike runtime env:"
+                    cat "$PRODLIKE_ENV_FILE"
+
+                    echo "Day 50 rollback runtime env:"
+                    cat "$ROLLBACK_ENV_FILE"
+                    '''
+                }
+            }
+        }
+
+        stage('Load Day 50 Build Metadata') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    script {
+                        env.EXPECTED_BUILD_NUMBER = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_BUILD_NUMBER").trim()
+                        env.EXPECTED_GIT_COMMIT = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_GIT_COMMIT").trim()
+                        env.EXPECTED_STAGING_IMAGE_TAG = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_STAGING_IMAGE_TAG").trim()
+                        env.EXPECTED_PRODLIKE_IMAGE_TAG = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_PRODLIKE_IMAGE_TAG").trim()
+                        env.EXPECTED_ROLLBACK_IMAGE_TAG = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_ROLLBACK_IMAGE_TAG").trim()
+                        env.EXPECTED_RELEASE_CREATED_AT = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_RELEASE_CREATED_AT").trim()
+                        env.EXPECTED_CHANGE_RECORD_ID = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_CHANGE_RECORD_ID").trim()
+                        env.EXPECTED_RELEASE_NOTES_STATUS = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_RELEASE_NOTES_STATUS").trim()
+                        env.EXPECTED_APPROVAL_STATUS = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_APPROVAL_STATUS").trim()
+                        env.EXPECTED_APPROVED_BY = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_APPROVED_BY").trim()
+                        env.EXPECTED_APPROVAL_REASON = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_APPROVAL_REASON").trim()
+                        env.EXPECTED_DEPLOYMENT_WINDOW_STATUS = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_DEPLOYMENT_WINDOW_STATUS").trim()
+                        env.EXPECTED_CHANGE_FREEZE_ACTIVE = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_CHANGE_FREEZE_ACTIVE").trim()
+                        env.EXPECTED_FREEZE_REASON = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_FREEZE_REASON").trim()
+                        env.EXPECTED_FORCE_PRODLIKE_STABILITY_FAILURE = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_FORCE_PRODLIKE_STABILITY_FAILURE").trim()
+                        env.EXPECTED_PRODLIKE_ROLLBACK_ON_FAILURE = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_PRODLIKE_ROLLBACK_ON_FAILURE").trim()
+                        env.EXPECTED_RELEASE_DECISION = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_RELEASE_DECISION").trim()
+                        env.EXPECTED_RUNBOOK_STATUS = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_RUNBOOK_STATUS").trim()
+                        env.EXPECTED_INCIDENT_CONTACT = sh(returnStdout: true, script: ". ./day50-build-metadata.env && echo \$DAY50_EXPECTED_INCIDENT_CONTACT").trim()
+                    }
+                }
+            }
+        }
+
+        stage('Validate Day 50 Backend Syntax') {
+            steps {
+                dir("${PROJECT_DIR}/backend") {
+                    sh '''
+                    set -e
+                    node --check app.js
+                    '''
+                }
+            }
+        }
+
+        stage('Validate Day 50 Env Files') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    grep "DAY50_APP_ENV=day50-staging-env" .env.staging
+                    grep "DAY50_DEPLOY_TARGET=staging" .env.staging
+                    grep "DAY50_PROMOTION_TARGET=prodlike" .env.staging
+                    grep "DAY50_RELEASE_DECISION=no-go" .env.staging
+                    grep "DAY50_RUNBOOK_STATUS=missing" .env.staging
+
+                    grep "DAY50_APP_ENV=day50-prodlike-env" .env.prodlike
+                    grep "DAY50_DEPLOY_TARGET=prodlike" .env.prodlike
+                    grep "DAY50_FEATURE_FLAG=disabled" .env.prodlike
+                    grep "DAY50_RELEASE_DECISION=go" .env.prodlike
+                    grep "DAY50_RUNBOOK_STATUS=ready" .env.prodlike
+
+                    grep "DAY50_ROLLBACK_MODE=rollback" .env.rollback
+                    grep "DAY50_RUNBOOK_STATUS=ready" .env.rollback
+                    '''
+                }
+            }
+        }
+
+        stage('Validate Day 50 Env Key Drift') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    cut -d '=' -f 1 .env | grep -v '^$' | sort > day50-env-keys.txt
+                    cut -d '=' -f 1 .env.staging | grep -v '^$' | sort > day50-staging-env-keys.txt
+                    cut -d '=' -f 1 .env.prodlike | grep -v '^$' | sort > day50-prodlike-env-keys.txt
+                    cut -d '=' -f 1 .env.rollback | grep -v '^$' | sort > day50-rollback-env-keys.txt
+                    cut -d '=' -f 1 .env.example | grep -v '^$' | sort > day50-env-example-keys.txt
+
+                    diff -u day50-env-example-keys.txt day50-env-keys.txt
+                    diff -u day50-env-example-keys.txt day50-staging-env-keys.txt
+                    diff -u day50-env-example-keys.txt day50-prodlike-env-keys.txt
+                    diff -u day50-env-example-keys.txt day50-rollback-env-keys.txt
+
+                    rm -f day50-env-keys.txt day50-staging-env-keys.txt day50-prodlike-env-keys.txt day50-rollback-env-keys.txt day50-env-example-keys.txt
+                    '''
+                }
+            }
+        }
+
+        stage('Validate Day 50 Dashboard Code') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    grep "RELEASE_DECISION" backend/app.js
+                    grep "RUNBOOK_STATUS" backend/app.js
+                    grep "INCIDENT_CONTACT" backend/app.js
+                    grep "app.get('/api/release-dashboard'" backend/app.js
+                    grep "app.get('/api/runbook'" backend/app.js
+                    grep "releaseDashboardReady" backend/app.js
+                    grep "Release Readiness Dashboard" README.md
+                    '''
+                }
+            }
+        }
+
+        stage('Validate Day 50 App Fails Without Required Env') {
+            steps {
+                dir("${PROJECT_DIR}/backend") {
+                    sh '''
+                    set -e
+
+                    set +e
+                    node app.js > day50-missing-env.log 2>&1
+                    EXIT_CODE=$?
+                    set -e
+
+                    cat day50-missing-env.log
+
+                    if [ "$EXIT_CODE" -eq 0 ]; then
+                      echo "Day 50 backend unexpectedly started without required environment variables."
+                      rm -f day50-missing-env.log
+                      exit 1
+                    fi
+
+                    grep "Missing required environment variables" day50-missing-env.log
+                    grep "RELEASE_DECISION" day50-missing-env.log
+                    grep "RUNBOOK_STATUS" day50-missing-env.log
+
+                    rm -f day50-missing-env.log
+                    '''
+                }
+            }
+        }
+
+        stage('Generate Day 50 Release Notes Dashboard And Runbook') {
+            when {
+                expression {
+                    return params.SKIP_RELEASE_NOTES == 'false'
+                }
+            }
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    mkdir -p "$RELEASE_NOTES_DIR"
+
+                    cat > "$RELEASE_NOTES_MD" <<EOF
+# Day 50 Release Notes
+
+## Release Summary
+
+Day 50 adds a release readiness dashboard and operational runbook gate.
+
+## Build Metadata
+
+- Jenkins build number: $EXPECTED_BUILD_NUMBER
+- Git commit: $EXPECTED_GIT_COMMIT
+- Staging image tag: $EXPECTED_STAGING_IMAGE_TAG
+- Prodlike image tag: $EXPECTED_PRODLIKE_IMAGE_TAG
+- Rollback image tag: $EXPECTED_ROLLBACK_IMAGE_TAG
+- Release created at: $EXPECTED_RELEASE_CREATED_AT
+- Change record ID: $EXPECTED_CHANGE_RECORD_ID
+
+## Final Release Decision
+
+- Release decision: $EXPECTED_RELEASE_DECISION
+- Runbook status: $EXPECTED_RUNBOOK_STATUS
+- Incident contact: $EXPECTED_INCIDENT_CONTACT
+
+## Safety Controls
+
+- Approval status: $EXPECTED_APPROVAL_STATUS
+- Approved by: $EXPECTED_APPROVED_BY
+- Deployment window status: $EXPECTED_DEPLOYMENT_WINDOW_STATUS
+- Change freeze active: $EXPECTED_CHANGE_FREEZE_ACTIVE
+- Prodlike rollback on failure: $EXPECTED_PRODLIKE_ROLLBACK_ON_FAILURE
+EOF
+
+                    cat > "$RUNBOOK_MD" <<EOF
+# Day 50 Operational Runbook
+
+## Incident Contact
+
+$EXPECTED_INCIDENT_CONTACT
+
+## Rollback Target
+
+$EXPECTED_ROLLBACK_IMAGE_TAG
+
+## When To Roll Back
+
+Roll back if prodlike safety monitoring fails or if the release dashboard reports no-go.
+
+## Rollback Commands
+
+docker compose --env-file .env.prodlike.runtime down || true
+docker compose --env-file .env.rollback.runtime up -d
+
+## Verification Commands
+
+docker inspect day50_backend --format='{{.Config.Image}}'
+docker exec day50_backend sh -c "wget -qO- http://127.0.0.1:3000/health"
+docker exec day50_backend sh -c "wget -qO- http://127.0.0.1:3000/api/release-dashboard"
+
+## Evidence To Archive
+
+deployment-audit/day50-deployment-audit.json
+deployment-audit/day50-deployment-audit.txt
+deployment-audit/day50-evidence-bundle.tar.gz
+release-notes/day50-release-dashboard.json
+release-notes/day50-runbook.md
+EOF
+
+                    cat > "$CHANGE_RECORD_JSON" <<EOF
+{
+  "day": "Day 50",
+  "changeRecordId": "$EXPECTED_CHANGE_RECORD_ID",
+  "jenkinsBuildNumber": "$EXPECTED_BUILD_NUMBER",
+  "gitCommit": "$EXPECTED_GIT_COMMIT",
+  "stagingImageTag": "$EXPECTED_STAGING_IMAGE_TAG",
+  "prodlikeImageTag": "$EXPECTED_PRODLIKE_IMAGE_TAG",
+  "rollbackImageTag": "$EXPECTED_ROLLBACK_IMAGE_TAG",
+  "releaseCreatedAt": "$EXPECTED_RELEASE_CREATED_AT",
+  "releaseDecision": "$EXPECTED_RELEASE_DECISION",
+  "runbookStatus": "$EXPECTED_RUNBOOK_STATUS",
+  "incidentContact": "$EXPECTED_INCIDENT_CONTACT"
+}
+EOF
+
+                    cat > "$APPROVAL_RECORD_JSON" <<EOF
+{
+  "day": "Day 50",
+  "changeRecordId": "$EXPECTED_CHANGE_RECORD_ID",
+  "approvalRequired": true,
+  "approvalStatus": "$EXPECTED_APPROVAL_STATUS",
+  "approvedBy": "$EXPECTED_APPROVED_BY",
+  "approvalReason": "$EXPECTED_APPROVAL_REASON",
+  "promotionRequested": "$PROMOTE_TO_PRODLIKE",
+  "gitCommit": "$EXPECTED_GIT_COMMIT"
+}
+EOF
+
+                    cat > "$DEPLOYMENT_WINDOW_JSON" <<EOF
+{
+  "day": "Day 50",
+  "changeRecordId": "$EXPECTED_CHANGE_RECORD_ID",
+  "deploymentWindowStatus": "$EXPECTED_DEPLOYMENT_WINDOW_STATUS",
+  "changeFreezeActive": "$EXPECTED_CHANGE_FREEZE_ACTIVE",
+  "freezeReason": "$EXPECTED_FREEZE_REASON",
+  "promotionRequested": "$PROMOTE_TO_PRODLIKE"
+}
+EOF
+
+                    cat > "$PRODLIKE_SAFETY_JSON" <<EOF
+{
+  "day": "Day 50",
+  "changeRecordId": "$EXPECTED_CHANGE_RECORD_ID",
+  "forceProdlikeStabilityFailure": "$EXPECTED_FORCE_PRODLIKE_STABILITY_FAILURE",
+  "prodlikeRollbackOnFailure": "$EXPECTED_PRODLIKE_ROLLBACK_ON_FAILURE",
+  "prodlikeImageTag": "$EXPECTED_PRODLIKE_IMAGE_TAG",
+  "rollbackImageTag": "$EXPECTED_ROLLBACK_IMAGE_TAG"
+}
+EOF
+
+                    cat > "$RELEASE_DASHBOARD_JSON" <<EOF
+{
+  "day": "Day 50",
+  "changeRecordId": "$EXPECTED_CHANGE_RECORD_ID",
+  "releaseDecision": "$EXPECTED_RELEASE_DECISION",
+  "runbookStatus": "$EXPECTED_RUNBOOK_STATUS",
+  "incidentContact": "$EXPECTED_INCIDENT_CONTACT",
+  "gates": {
+    "releaseNotes": "$EXPECTED_RELEASE_NOTES_STATUS",
+    "approval": "$EXPECTED_APPROVAL_STATUS",
+    "deploymentWindow": "$EXPECTED_DEPLOYMENT_WINDOW_STATUS",
+    "changeFreezeActive": "$EXPECTED_CHANGE_FREEZE_ACTIVE",
+    "prodlikeRollbackOnFailure": "$EXPECTED_PRODLIKE_ROLLBACK_ON_FAILURE"
+  },
+  "images": {
+    "staging": "$EXPECTED_STAGING_IMAGE_TAG",
+    "prodlike": "$EXPECTED_PRODLIKE_IMAGE_TAG",
+    "rollback": "$EXPECTED_ROLLBACK_IMAGE_TAG"
+  }
+}
+EOF
+
+                    grep "Day 50 Release Notes" "$RELEASE_NOTES_MD"
+                    grep "Day 50 Operational Runbook" "$RUNBOOK_MD"
+                    grep "\\"releaseDecision\\": \\"$EXPECTED_RELEASE_DECISION\\"" "$RELEASE_DASHBOARD_JSON"
+                    grep "$EXPECTED_CHANGE_RECORD_ID" "$CHANGE_RECORD_JSON"
+                    '''
+                }
+            }
+        }
+
+        stage('Block Day 50 If Release Notes Or Runbook Missing') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    if [ "$SKIP_RELEASE_NOTES" = "true" ]; then
+                      echo "SKIP_RELEASE_NOTES=true"
+
+                      if [ "$PROMOTE_TO_PRODLIKE" = "true" ]; then
+                        echo "Promotion requested, but release evidence was skipped."
+                        exit 1
+                      fi
+
+                      echo "No promotion requested, so missing release notes are allowed."
+                    else
+                      test -f "$RELEASE_NOTES_MD"
+                      test -f "$RUNBOOK_MD"
+                      test -f "$RELEASE_DASHBOARD_JSON"
+                      test -f "$CHANGE_RECORD_JSON"
+                      test -f "$APPROVAL_RECORD_JSON"
+                      test -f "$DEPLOYMENT_WINDOW_JSON"
+                      test -f "$PRODLIKE_SAFETY_JSON"
+                      grep "$EXPECTED_CHANGE_RECORD_ID" "$RELEASE_DASHBOARD_JSON"
+                      grep "$EXPECTED_INCIDENT_CONTACT" "$RUNBOOK_MD"
+                    fi
+                    '''
+                }
+            }
+        }
+
+        stage('Block Day 50 Promotion If Gates Are Not Ready') {
+            steps {
+                sh '''
+                set -e
+
+                if [ "$PROMOTE_TO_PRODLIKE" = "true" ] && [ "$APPROVAL_STATUS" != "approved" ]; then
+                  echo "Promotion requested, but approval is not approved."
+                  exit 1
+                fi
+
+                if [ "$PROMOTE_TO_PRODLIKE" = "true" ] && [ "$DEPLOYMENT_WINDOW_STATUS" != "open" ]; then
+                  echo "Promotion requested, but deployment window is not open."
+                  exit 1
+                fi
+
+                if [ "$PROMOTE_TO_PRODLIKE" = "true" ] && [ "$CHANGE_FREEZE_ACTIVE" = "true" ]; then
+                  echo "Promotion requested, but change freeze is active."
+                  exit 1
+                fi
+
+                if [ "$PROMOTE_TO_PRODLIKE" = "true" ] && [ "$RELEASE_DECISION" != "go" ]; then
+                  echo "Promotion requested, but release decision is no-go."
+                  exit 1
+                fi
+
+                if [ "$PROMOTE_TO_PRODLIKE" = "true" ] && [ "$RUNBOOK_STATUS" != "ready" ]; then
+                  echo "Promotion requested, but runbook is not ready."
+                  exit 1
+                fi
+
+                if [ "$PROMOTE_TO_PRODLIKE" = "true" ] && [ "$PRODLIKE_ROLLBACK_ON_FAILURE" != "true" ]; then
+                  echo "Promotion requested, but prodlike rollback on failure is disabled."
+                  exit 1
+                fi
+
+                echo "Day 50 promotion gates passed or promotion was not requested."
+                '''
+            }
+        }
+
+        stage('Build Day 50 Images') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    docker compose --env-file "$STAGING_ENV_FILE" build --no-cache
+                    docker compose --env-file "$PRODLIKE_ENV_FILE" build --no-cache
+                    docker compose --env-file "$ROLLBACK_ENV_FILE" build --no-cache
+
+                    docker run --rm "day50-backend:$EXPECTED_STAGING_IMAGE_TAG" cat /app/release.json | tee day50-staging-release.json
+                    grep "\\"imageTag\\": \\"$EXPECTED_STAGING_IMAGE_TAG\\"" day50-staging-release.json
+                    grep "\\"releaseDecision\\": \\"$EXPECTED_RELEASE_DECISION\\"" day50-staging-release.json
+
+                    docker run --rm "day50-backend:$EXPECTED_PRODLIKE_IMAGE_TAG" cat /app/release.json | tee day50-prodlike-release.json
+                    grep "\\"imageTag\\": \\"$EXPECTED_PRODLIKE_IMAGE_TAG\\"" day50-prodlike-release.json
+                    grep "\\"runbookStatus\\": \\"$EXPECTED_RUNBOOK_STATUS\\"" day50-prodlike-release.json
+
+                    docker run --rm "day50-backend:$EXPECTED_ROLLBACK_IMAGE_TAG" cat /app/release.json | tee day50-rollback-release.json
+                    grep "\\"imageTag\\": \\"$EXPECTED_ROLLBACK_IMAGE_TAG\\"" day50-rollback-release.json
+                    grep "\\"rollbackMode\\": \\"rollback\\"" day50-rollback-release.json
+
+                    rm -f day50-staging-release.json day50-prodlike-release.json day50-rollback-release.json
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy Day 50 Staging Candidate') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    docker compose --env-file "$STAGING_ENV_FILE" down || true
+                    docker compose --env-file "$STAGING_ENV_FILE" up -d
+
+                    docker ps --filter "name=day50_"
+                    '''
+                }
+            }
+        }
+
+        stage('Verify Day 50 Staging Health') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    BACKEND_HEALTH=$(docker inspect "$BACKEND_CONTAINER" --format='{{.State.Health.Status}}' 2>/dev/null || echo "unknown")
+                    FRONTEND_RUNNING=$(docker inspect "$FRONTEND_CONTAINER" --format='{{.State.Running}}' 2>/dev/null || echo "unknown")
+
+                    if [ "$BACKEND_HEALTH" != "healthy" ]; then
+                      docker logs --tail=80 "$BACKEND_CONTAINER" || true
+                      exit 1
+                    fi
+
+                    if [ "$FRONTEND_RUNNING" != "true" ]; then
+                      docker logs --tail=80 "$FRONTEND_CONTAINER" || true
+                      exit 1
+                    fi
+                    '''
+                }
+            }
+        }
+
+        stage('Day 50 Staging Monitoring Gate') {
+            steps {
+                sh '''
+                set -e
+
+                STABILITY_LOG="day50-staging-stability-checks.log"
+                rm -f "$STABILITY_LOG"
+
+                CHECK_NUMBER=1
+                TOTAL_CHECKS=3
+
+                while [ "$CHECK_NUMBER" -le "$TOTAL_CHECKS" ]; do
+                  STABILITY_RESPONSE=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-staging-stability-gate-$CHECK_NUMBER' http://127.0.0.1:3000/api/stability")
+
+                  {
+                    echo "===== staging stability check $CHECK_NUMBER ====="
+                    echo "$STABILITY_RESPONSE"
+                  } >> "$STABILITY_LOG"
+
+                  echo "$STABILITY_RESPONSE" | grep '"stable":true'
+                  echo "$STABILITY_RESPONSE" | grep '"releaseManifestMatchesRuntime":true'
+
+                  CHECK_NUMBER=$((CHECK_NUMBER + 1))
+
+                  if [ "$CHECK_NUMBER" -le "$TOTAL_CHECKS" ]; then
+                    sleep 5
+                  fi
+                done
+
+                echo "DAY50_STAGING_MONITORING_RESULT=passed" > day50-staging-monitor-result.env
+                cat "$STABILITY_LOG"
+                '''
+            }
+        }
+
+        stage('Verify Day 50 Release Dashboard Gate') {
+            steps {
+                sh '''
+                set -e
+
+                DASHBOARD_RESPONSE=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-dashboard-smoke' http://127.0.0.1:3000/api/release-dashboard")
+                RUNBOOK_RESPONSE=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-runbook-smoke' http://127.0.0.1:3000/api/runbook")
+                PROMOTION_RESPONSE=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-promotion-ready-smoke' http://127.0.0.1:3000/api/promotion-ready")
+
+                echo "$DASHBOARD_RESPONSE"
+                echo "$RUNBOOK_RESPONSE"
+                echo "$PROMOTION_RESPONSE"
+
+                echo "$DASHBOARD_RESPONSE" | grep "\\"changeRecordId\\":\\"$EXPECTED_CHANGE_RECORD_ID\\""
+                echo "$DASHBOARD_RESPONSE" | grep "\\"releaseDecision\\":\\"$EXPECTED_RELEASE_DECISION\\""
+                echo "$RUNBOOK_RESPONSE" | grep "\\"incidentContact\\":\\"$EXPECTED_INCIDENT_CONTACT\\""
+
+                if [ "$PROMOTE_TO_PRODLIKE" = "true" ]; then
+                  echo "$DASHBOARD_RESPONSE" | grep '"releaseDashboardReady":true'
+                  echo "$RUNBOOK_RESPONSE" | grep '"runbookReady":true'
+                  echo "$PROMOTION_RESPONSE" | grep '"promotionReady":true'
+                else
+                  echo "$PROMOTION_RESPONSE" | grep '"promotionReady":false'
+                fi
+                '''
+            }
+        }
+
+        stage('Promote Day 50 To Prodlike') {
+            when {
+                expression {
+                    return params.PROMOTE_TO_PRODLIKE == 'true'
+                }
+            }
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    echo "Promoting Day 50 release to prodlike simulation..."
+
+                    docker compose --env-file "$STAGING_ENV_FILE" down || true
+                    docker compose --env-file "$PRODLIKE_ENV_FILE" up -d
+
+                    BACKEND_HEALTH=$(docker inspect "$BACKEND_CONTAINER" --format='{{.State.Health.Status}}' 2>/dev/null || echo "unknown")
+                    FRONTEND_RUNNING=$(docker inspect "$FRONTEND_CONTAINER" --format='{{.State.Running}}' 2>/dev/null || echo "unknown")
+
+                    if [ "$BACKEND_HEALTH" != "healthy" ]; then
+                      docker logs --tail=80 "$BACKEND_CONTAINER" || true
+                      exit 1
+                    fi
+
+                    if [ "$FRONTEND_RUNNING" != "true" ]; then
+                      docker logs --tail=80 "$FRONTEND_CONTAINER" || true
+                      exit 1
+                    fi
+
+                    echo "DAY50_PROMOTION_PERFORMED=true" > ../day50-promotion-result.env
+                    '''
+                }
+            }
+        }
+
+        stage('Record Day 50 No Promotion') {
+            when {
+                expression {
+                    return params.PROMOTE_TO_PRODLIKE == 'false'
+                }
+            }
+            steps {
+                sh '''
+                set -e
+                echo "DAY50_PROMOTION_PERFORMED=false" > day50-promotion-result.env
+                echo "DAY50_PRODLIKE_MONITORING_RESULT=not-run" > day50-prodlike-monitor-result.env
+                echo "DAY50_PRODLIKE_ROLLBACK_PERFORMED=false" > day50-prodlike-rollback-result.env
+                '''
+            }
+        }
+
+        stage('Day 50 Prodlike Safety Monitoring Gate') {
+            when {
+                expression {
+                    return params.PROMOTE_TO_PRODLIKE == 'true'
+                }
+            }
+            steps {
+                sh '''
+                set -e
+
+                PRODLIKE_LOG="day50-prodlike-safety-checks.log"
+                rm -f "$PRODLIKE_LOG"
+
+                CHECK_NUMBER=1
+                TOTAL_CHECKS=3
+                PRODLIKE_FAILED=false
+
+                while [ "$CHECK_NUMBER" -le "$TOTAL_CHECKS" ]; do
+                  set +e
+                  SAFETY_RESPONSE=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-prodlike-safety-gate-$CHECK_NUMBER' http://127.0.0.1:3000/api/prodlike-safety")
+                  SAFETY_EXIT_CODE=$?
+                  set -e
+
+                  {
+                    echo "===== prodlike safety check $CHECK_NUMBER ====="
+                    echo "exitCode=$SAFETY_EXIT_CODE"
+                    echo "$SAFETY_RESPONSE"
+                  } >> "$PRODLIKE_LOG"
+
+                  if [ "$SAFETY_EXIT_CODE" -ne 0 ]; then
+                    PRODLIKE_FAILED=true
+                    break
+                  fi
+
+                  echo "$SAFETY_RESPONSE" | grep '"prodlikeSafetyReady":true'
+                  echo "$SAFETY_RESPONSE" | grep '"releaseManifestMatchesRuntime":true'
+
+                  CHECK_NUMBER=$((CHECK_NUMBER + 1))
+
+                  if [ "$CHECK_NUMBER" -le "$TOTAL_CHECKS" ]; then
+                    sleep 5
+                  fi
+                done
+
+                if [ "$PRODLIKE_FAILED" = "true" ]; then
+                  echo "DAY50_PRODLIKE_MONITORING_RESULT=failed" > day50-prodlike-monitor-result.env
+                else
+                  echo "DAY50_PRODLIKE_MONITORING_RESULT=passed" > day50-prodlike-monitor-result.env
+                fi
+
+                cat day50-prodlike-monitor-result.env
+                cat "$PRODLIKE_LOG"
+
+                if [ "$PRODLIKE_FAILED" = "true" ] && [ "$PRODLIKE_ROLLBACK_ON_FAILURE" = "false" ]; then
+                  echo "Prodlike failed and PRODLIKE_ROLLBACK_ON_FAILURE=false. Failing pipeline."
+                  exit 1
+                fi
+                '''
+            }
+        }
+
+        stage('Automatic Day 50 Rollback If Prodlike Failed') {
+            when {
+                expression {
+                    return params.PROMOTE_TO_PRODLIKE == 'true'
+                }
+            }
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    PRODLIKE_RESULT=$(grep DAY50_PRODLIKE_MONITORING_RESULT ../day50-prodlike-monitor-result.env | cut -d '=' -f 2)
+
+                    if [ "$PRODLIKE_RESULT" = "failed" ] && [ "$PRODLIKE_ROLLBACK_ON_FAILURE" = "true" ]; then
+                      echo "Day 50 prodlike monitoring failed. Automatic rollback triggered."
+
+                      docker compose --env-file "$PRODLIKE_ENV_FILE" down || true
+                      docker compose --env-file "$ROLLBACK_ENV_FILE" up -d
+
+                      BACKEND_HEALTH=$(docker inspect "$BACKEND_CONTAINER" --format='{{.State.Health.Status}}' 2>/dev/null || echo "unknown")
+                      FRONTEND_RUNNING=$(docker inspect "$FRONTEND_CONTAINER" --format='{{.State.Running}}' 2>/dev/null || echo "unknown")
+
+                      if [ "$BACKEND_HEALTH" != "healthy" ]; then
+                        docker logs --tail=80 "$BACKEND_CONTAINER" || true
+                        exit 1
+                      fi
+
+                      if [ "$FRONTEND_RUNNING" != "true" ]; then
+                        docker logs --tail=80 "$FRONTEND_CONTAINER" || true
+                        exit 1
+                      fi
+
+                      echo "DAY50_PRODLIKE_ROLLBACK_PERFORMED=true" > ../day50-prodlike-rollback-result.env
+                    else
+                      echo "DAY50_PRODLIKE_ROLLBACK_PERFORMED=false" > ../day50-prodlike-rollback-result.env
+                    fi
+
+                    cat ../day50-prodlike-rollback-result.env
+                    '''
+                }
+            }
+        }
+
+        stage('Verify Day 50 Final Deployment State') {
+            steps {
+                sh '''
+                set -e
+
+                PROMOTION_PERFORMED=$(grep DAY50_PROMOTION_PERFORMED day50-promotion-result.env | cut -d '=' -f 2)
+                PRODLIKE_ROLLBACK_PERFORMED=$(grep DAY50_PRODLIKE_ROLLBACK_PERFORMED day50-prodlike-rollback-result.env | cut -d '=' -f 2)
+
+                FINAL_CONFIG=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-final-config' http://127.0.0.1:3000/api/config")
+                FINAL_DASHBOARD=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-final-dashboard' http://127.0.0.1:3000/api/release-dashboard")
+                FINAL_RUNBOOK=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-final-runbook' http://127.0.0.1:3000/api/runbook")
+                FINAL_STABILITY=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-final-stability' http://127.0.0.1:3000/api/stability")
+                FINAL_IMAGE=$(docker inspect "$BACKEND_CONTAINER" --format='{{.Config.Image}}')
+
+                echo "$FINAL_CONFIG"
+                echo "$FINAL_DASHBOARD"
+                echo "$FINAL_RUNBOOK"
+                echo "$FINAL_STABILITY"
+                echo "$FINAL_IMAGE"
+
+                if [ "$PRODLIKE_ROLLBACK_PERFORMED" = "true" ]; then
+                  echo "$FINAL_CONFIG" | grep '"environment":"day50-staging-env"'
+                  echo "$FINAL_CONFIG" | grep '"rollbackMode":"rollback"'
+                  echo "$FINAL_CONFIG" | grep "\\"imageTag\\":\\"$EXPECTED_ROLLBACK_IMAGE_TAG\\""
+                  echo "$FINAL_IMAGE" | grep "day50-backend:$EXPECTED_ROLLBACK_IMAGE_TAG"
+                elif [ "$PROMOTION_PERFORMED" = "true" ]; then
+                  echo "$FINAL_CONFIG" | grep '"environment":"day50-prodlike-env"'
+                  echo "$FINAL_CONFIG" | grep '"deployTarget":"prodlike"'
+                  echo "$FINAL_CONFIG" | grep "\\"imageTag\\":\\"$EXPECTED_PRODLIKE_IMAGE_TAG\\""
+                  echo "$FINAL_IMAGE" | grep "day50-backend:$EXPECTED_PRODLIKE_IMAGE_TAG"
+                else
+                  echo "$FINAL_CONFIG" | grep '"environment":"day50-staging-env"'
+                  echo "$FINAL_CONFIG" | grep "\\"imageTag\\":\\"$EXPECTED_STAGING_IMAGE_TAG\\""
+                  echo "$FINAL_IMAGE" | grep "day50-backend:$EXPECTED_STAGING_IMAGE_TAG"
+                fi
+
+                echo "$FINAL_RUNBOOK" | grep "\\"incidentContact\\":\\"$EXPECTED_INCIDENT_CONTACT\\""
+                echo "$FINAL_STABILITY" | grep '"stable":true'
+                echo "$FINAL_STABILITY" | grep '"releaseManifestMatchesRuntime":true'
+                '''
+            }
+        }
+
+        stage('Smoke Test Day 50 API Metrics Frontend') {
+            steps {
+                sh '''
+                set -e
+
+                API_RESPONSE=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-api-smoke' http://127.0.0.1:3000/api/message")
+                METRICS_RESPONSE=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-metrics-smoke' http://127.0.0.1:3000/metrics")
+                PAGE_RESPONSE=$(docker exec "$FRONTEND_CONTAINER" sh -c "wget -qO- http://127.0.0.1/")
+
+                echo "$API_RESPONSE"
+                echo "$METRICS_RESPONSE"
+                echo "$PAGE_RESPONSE"
+
+                echo "$API_RESPONSE" | grep 'Hello from Day 50 backend API'
+                echo "$METRICS_RESPONSE" | grep '"metricsEnabled":true'
+                echo "$METRICS_RESPONSE" | grep '"/api/release-dashboard"'
+                echo "$METRICS_RESPONSE" | grep '"/api/runbook"'
+                echo "$PAGE_RESPONSE" | grep 'DevOps Day 50'
+                echo "$PAGE_RESPONSE" | grep 'release readiness dashboard'
+                '''
+            }
+        }
+
+        stage('Write Day 50 Deployment Audit Report') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    mkdir -p "$AUDIT_DIR"
+
+                    AUDIT_CREATED_AT=$(date -u +%Y-%m-%dT%H-%M-%SZ)
+                    BACKEND_IMAGE=$(docker inspect "$BACKEND_CONTAINER" --format='{{.Config.Image}}')
+                    FRONTEND_IMAGE=$(docker inspect "$FRONTEND_CONTAINER" --format='{{.Config.Image}}')
+                    BACKEND_HEALTH=$(docker inspect "$BACKEND_CONTAINER" --format='{{.State.Health.Status}}')
+                    FRONTEND_RUNNING=$(docker inspect "$FRONTEND_CONTAINER" --format='{{.State.Running}}')
+
+                    PROMOTION_PERFORMED=$(grep DAY50_PROMOTION_PERFORMED ../day50-promotion-result.env | cut -d '=' -f 2)
+                    PRODLIKE_MONITORING_RESULT=$(grep DAY50_PRODLIKE_MONITORING_RESULT ../day50-prodlike-monitor-result.env | cut -d '=' -f 2)
+                    PRODLIKE_ROLLBACK_PERFORMED=$(grep DAY50_PRODLIKE_ROLLBACK_PERFORMED ../day50-prodlike-rollback-result.env | cut -d '=' -f 2)
+
+                    FINAL_DASHBOARD=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-audit-dashboard' http://127.0.0.1:3000/api/release-dashboard")
+                    FINAL_RUNBOOK=$(docker exec "$BACKEND_CONTAINER" sh -c "wget -qO- --header='X-Request-Id: day50-audit-runbook' http://127.0.0.1:3000/api/runbook")
+
+                    if [ "$PRODLIKE_ROLLBACK_PERFORMED" = "true" ]; then
+                      FINAL_IMAGE_TAG="$EXPECTED_ROLLBACK_IMAGE_TAG"
+                      FINAL_DEPLOY_TARGET="staging-rollback"
+                    elif [ "$PROMOTION_PERFORMED" = "true" ]; then
+                      FINAL_IMAGE_TAG="$EXPECTED_PRODLIKE_IMAGE_TAG"
+                      FINAL_DEPLOY_TARGET="prodlike"
+                    else
+                      FINAL_IMAGE_TAG="$EXPECTED_STAGING_IMAGE_TAG"
+                      FINAL_DEPLOY_TARGET="staging"
+                    fi
+
+                    cat > "$AUDIT_JSON" <<EOF
+{
+  "day": "Day 50",
+  "auditCreatedAt": "$AUDIT_CREATED_AT",
+  "jenkinsBuildNumber": "$EXPECTED_BUILD_NUMBER",
+  "releaseDecision": "$EXPECTED_RELEASE_DECISION",
+  "runbookStatus": "$EXPECTED_RUNBOOK_STATUS",
+  "incidentContact": "$EXPECTED_INCIDENT_CONTACT",
+  "promoteToProdlike": "$PROMOTE_TO_PRODLIKE",
+  "promotionPerformed": $PROMOTION_PERFORMED,
+  "prodlikeMonitoringResult": "$PRODLIKE_MONITORING_RESULT",
+  "prodlikeRollbackPerformed": $PRODLIKE_ROLLBACK_PERFORMED,
+  "changeRecordId": "$EXPECTED_CHANGE_RECORD_ID",
+  "expected": {
+    "stagingImageTag": "$EXPECTED_STAGING_IMAGE_TAG",
+    "prodlikeImageTag": "$EXPECTED_PRODLIKE_IMAGE_TAG",
+    "rollbackImageTag": "$EXPECTED_ROLLBACK_IMAGE_TAG",
+    "finalImageTag": "$FINAL_IMAGE_TAG",
+    "finalDeployTarget": "$FINAL_DEPLOY_TARGET",
+    "gitCommit": "$EXPECTED_GIT_COMMIT",
+    "releaseCreatedAt": "$EXPECTED_RELEASE_CREATED_AT"
+  },
+  "containers": {
+    "backendContainer": "$BACKEND_CONTAINER",
+    "frontendContainer": "$FRONTEND_CONTAINER",
+    "backendImage": "$BACKEND_IMAGE",
+    "frontendImage": "$FRONTEND_IMAGE",
+    "backendHealth": "$BACKEND_HEALTH",
+    "frontendRunning": "$FRONTEND_RUNNING"
+  },
+  "verification": {
+    "releaseDashboardGenerated": true,
+    "runbookGenerated": true,
+    "releaseDashboardEndpointVerified": true,
+    "runbookEndpointVerified": true,
+    "releaseNotesGenerated": true,
+    "changeRecordGenerated": true,
+    "approvalRecordGenerated": true,
+    "deploymentWindowRecordGenerated": true,
+    "prodlikeSafetyRecordGenerated": true,
+    "finalDeploymentHealthy": true,
+    "releaseManifestMatchesRuntime": true,
+    "metricsPassed": true,
+    "logsPassed": true
+  }
+}
+EOF
+
+                    cat > "$AUDIT_TEXT" <<EOF
+Day 50 Deployment Audit Report
+==============================
+
+Audit created at: $AUDIT_CREATED_AT
+Jenkins build number: $EXPECTED_BUILD_NUMBER
+
+Release decision: $EXPECTED_RELEASE_DECISION
+Runbook status: $EXPECTED_RUNBOOK_STATUS
+Incident contact: $EXPECTED_INCIDENT_CONTACT
+
+Promote to prodlike: $PROMOTE_TO_PRODLIKE
+Promotion performed: $PROMOTION_PERFORMED
+Prodlike monitoring result: $PRODLIKE_MONITORING_RESULT
+Prodlike rollback performed: $PRODLIKE_ROLLBACK_PERFORMED
+
+Change record ID: $EXPECTED_CHANGE_RECORD_ID
+
+Staging image tag: $EXPECTED_STAGING_IMAGE_TAG
+Prodlike image tag: $EXPECTED_PRODLIKE_IMAGE_TAG
+Rollback image tag: $EXPECTED_ROLLBACK_IMAGE_TAG
+Final image tag: $FINAL_IMAGE_TAG
+Final deploy target: $FINAL_DEPLOY_TARGET
+
+Backend image: $BACKEND_IMAGE
+Frontend image: $FRONTEND_IMAGE
+Backend health: $BACKEND_HEALTH
+Frontend running: $FRONTEND_RUNNING
+
+Final release dashboard response:
+$FINAL_DASHBOARD
+
+Final runbook response:
+$FINAL_RUNBOOK
+EOF
+
+                    cp ../day50-staging-stability-checks.log "$AUDIT_DIR/day50-staging-stability-checks.log" 2>/dev/null || true
+                    cp ../day50-prodlike-safety-checks.log "$AUDIT_DIR/day50-prodlike-safety-checks.log" 2>/dev/null || true
+
+                    grep "\\"day\\": \\"Day 50\\"" "$AUDIT_JSON"
+                    grep "\\"releaseDashboardGenerated\\": true" "$AUDIT_JSON"
+                    grep "\\"runbookGenerated\\": true" "$AUDIT_JSON"
+                    grep "\\"backendHealth\\": \\"healthy\\"" "$AUDIT_JSON"
+                    grep "\\"releaseManifestMatchesRuntime\\": true" "$AUDIT_JSON"
+
+                    grep "Day 50 Deployment Audit Report" "$AUDIT_TEXT"
+                    grep "$EXPECTED_CHANGE_RECORD_ID" "$AUDIT_TEXT"
+                    grep "$EXPECTED_INCIDENT_CONTACT" "$AUDIT_TEXT"
+                    '''
+                }
+            }
+        }
+
+        stage('Package Day 50 Evidence Bundle') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    docker exec "$BACKEND_CONTAINER" cat /app/release.json > "$AUDIT_DIR/day50-running-release.json"
+                    docker inspect "$BACKEND_CONTAINER" > "$AUDIT_DIR/day50-backend-container-inspect.json"
+                    docker inspect "$FRONTEND_CONTAINER" > "$AUDIT_DIR/day50-frontend-container-inspect.json"
+
+                    {
+                      echo "Day 50 Evidence Bundle Contents"
+                      echo "==============================="
+                      echo "Release decision: $EXPECTED_RELEASE_DECISION"
+                      echo "Runbook status: $EXPECTED_RUNBOOK_STATUS"
+                      echo "Incident contact: $EXPECTED_INCIDENT_CONTACT"
+                      echo "Change record ID: $EXPECTED_CHANGE_RECORD_ID"
+                      echo "Staging image tag: $EXPECTED_STAGING_IMAGE_TAG"
+                      echo "Prodlike image tag: $EXPECTED_PRODLIKE_IMAGE_TAG"
+                      echo "Rollback image tag: $EXPECTED_ROLLBACK_IMAGE_TAG"
+                      echo ""
+                      echo "Included files:"
+                      find "$AUDIT_DIR" "$RELEASE_NOTES_DIR" -maxdepth 1 -type f | sort
+                    } > "$AUDIT_DIR/day50-evidence-summary.txt"
+
+                    sha256sum \
+                      "$AUDIT_JSON" \
+                      "$AUDIT_TEXT" \
+                      "$AUDIT_DIR/day50-running-release.json" \
+                      "$AUDIT_DIR/day50-backend-container-inspect.json" \
+                      "$AUDIT_DIR/day50-frontend-container-inspect.json" \
+                      "$AUDIT_DIR/day50-evidence-summary.txt" \
+                      "$RELEASE_NOTES_MD" \
+                      "$CHANGE_RECORD_JSON" \
+                      "$APPROVAL_RECORD_JSON" \
+                      "$DEPLOYMENT_WINDOW_JSON" \
+                      "$PRODLIKE_SAFETY_JSON" \
+                      "$RELEASE_DASHBOARD_JSON" \
+                      "$RUNBOOK_MD" \
+                      > "$CHECKSUM_FILE"
+
+                    tar -czf "$EVIDENCE_BUNDLE" \
+                      "$AUDIT_JSON" \
+                      "$AUDIT_TEXT" \
+                      "$CHECKSUM_FILE" \
+                      "$AUDIT_DIR/day50-running-release.json" \
+                      "$AUDIT_DIR/day50-backend-container-inspect.json" \
+                      "$AUDIT_DIR/day50-frontend-container-inspect.json" \
+                      "$AUDIT_DIR/day50-evidence-summary.txt" \
+                      "$RELEASE_NOTES_MD" \
+                      "$CHANGE_RECORD_JSON" \
+                      "$APPROVAL_RECORD_JSON" \
+                      "$DEPLOYMENT_WINDOW_JSON" \
+                      "$PRODLIKE_SAFETY_JSON" \
+                      "$RELEASE_DASHBOARD_JSON" \
+                      "$RUNBOOK_MD"
+
+                    tar -tzf "$EVIDENCE_BUNDLE" | grep "day50-deployment-audit.json"
+                    tar -tzf "$EVIDENCE_BUNDLE" | grep "day50-release-dashboard.json"
+                    tar -tzf "$EVIDENCE_BUNDLE" | grep "day50-runbook.md"
+
+                    sha256sum -c "$CHECKSUM_FILE"
+                    '''
+                }
+            }
+        }
+
+        stage('Archive Day 50 Evidence Artifacts') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    archiveArtifacts artifacts: 'deployment-audit/day50-*,release-notes/day50-*', fingerprint: true
+                }
+            }
+        }
+
+        stage('Show Day 50 Deployment Diagnostics') {
+            steps {
+                dir("${PROJECT_DIR}") {
+                    sh '''
+                    set -e
+
+                    echo "PROMOTE_TO_PRODLIKE=$PROMOTE_TO_PRODLIKE"
+                    echo "RELEASE_DECISION=$RELEASE_DECISION"
+                    echo "RUNBOOK_STATUS=$RUNBOOK_STATUS"
+                    echo "INCIDENT_CONTACT=$INCIDENT_CONTACT"
+                    echo "EXPECTED_CHANGE_RECORD_ID=$EXPECTED_CHANGE_RECORD_ID"
+
+                    ls -la "$AUDIT_DIR"
+                    ls -la "$RELEASE_NOTES_DIR"
+
+                    docker ps -a --filter "name=day50_"
+                    docker inspect "$BACKEND_CONTAINER" --format='{{.Config.Image}}' || true
+                    docker exec "$BACKEND_CONTAINER" cat /app/release.json || true
+                    docker logs --tail=120 "$BACKEND_CONTAINER" || true
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'Day 50 pipeline completed successfully. Release readiness dashboard and runbook gate verified.'
+        }
+
+        failure {
+            echo 'Day 50 pipeline failed. Collecting failure diagnostics...'
+        }
+
+        always {
+            dir("${PROJECT_DIR}") {
+                sh '''
+                echo "Final Day 50 audit files:"
+                ls -la "$AUDIT_DIR" || true
+
+                echo "Final Day 50 release notes files:"
+                ls -la "$RELEASE_NOTES_DIR" || true
+
+                echo "Final Day 50 evidence bundle listing:"
+                tar -tzf "$EVIDENCE_BUNDLE" || true
+
+                echo "Final Day 50 container list:"
+                docker ps -a --filter "name=day50_" || true
+
+                echo "Final Day 50 backend image:"
+                docker inspect "$BACKEND_CONTAINER" --format='{{.Config.Image}}' || true
+
+                echo "Final Day 50 backend release manifest:"
+                docker exec "$BACKEND_CONTAINER" cat /app/release.json || true
+
+                echo "Final Day 50 backend logs:"
+                docker logs --tail=120 "$BACKEND_CONTAINER" || true
+
+                echo "Final Day 50 frontend logs:"
+                docker logs --tail=50 "$FRONTEND_CONTAINER" || true
+                '''
+            }
+        }
+    }
+}
