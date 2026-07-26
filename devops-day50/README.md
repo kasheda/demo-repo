@@ -160,3 +160,22 @@ Day 50 combines the recent deployment controls:
 Day 50 teaches the DevOps rule:
 
     A release is not just deployed. It is decided, documented, monitored, and recoverable.
+
+## Release Readiness Dashboard
+
+Day 50 adds a release-readiness dashboard that combines the deployment decision, runbook readiness, incident contact, approval status, deployment window, release notes, and runtime health.
+
+The release is ready only when:
+
+- `RELEASE_DECISION=go`
+- `RUNBOOK_STATUS=ready`
+- `INCIDENT_CONTACT` is configured
+- Release notes are generated
+- Approval is complete
+- The deployment window is open
+- No change freeze is active
+- Runtime and release manifest metadata match
+
+The `/api/release-dashboard` endpoint reports the combined release status.
+
+The `/api/runbook` endpoint reports runbook readiness and the configured incident contact.
