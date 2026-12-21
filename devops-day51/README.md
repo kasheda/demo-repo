@@ -63,6 +63,8 @@ Open `http://127.0.0.1:8180` and complete the Jenkins setup. The custom lab cont
 
 For a Pipeline from SCM job, set the script path to `devops-day51/Jenkinsfile`. The agent needs Bash, Docker, Compose v2, registry access, and `day51-gateway:lab` on the Docker daemon it uses. Publish A and B first. Bootstrap A once, then use **promote** with the two full digest references. **FAIL_SAFETY** produces a failed Jenkins build after successful recovery. The job archives `evidence/release.log` for inspection.
 
+If a new job initially offers **Build Now**, run it once to load the Jenkinsfile and register its parameters. Without image references that run stops at input validation. Then use **Build with Parameters**. For **bootstrap**, set `KNOWN_GOOD_REF` to A and leave `CANDIDATE_REF` blank. For **promote**, supply A and B.
+
 Keep the recorded B digest verified in both environments, A’s running image ID and gateway response after rollback, the recovery time, and the release status. Explain why the image ID confirms identity and why the safety response answers a different question.
 
 ## Templates
