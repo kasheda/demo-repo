@@ -17,16 +17,33 @@ pipeline {
         stage('Run Day 51 release') {
             steps {
                 dir('devops-day51') {
-                    sh '''#!/usr/bin/env bash
+                    script {
+                        def action = params.ACTION ?: 'promote'
+                        def knownGoodRef = (params.KNOWN_GOOD_REF ?: '').trim()
+                        def candidateRef = (params.CANDIDATE_REF ?: '').trim()
+
+                        if (!knownGoodRef || (action == 'promote' && !candidateRef)) {
+                            error('Use Build with Parameters. For bootstrap, supply KNOWN_GOOD_REF. For promote, supply KNOWN_GOOD_REF and CANDIDATE_REF. Use full repository@sha256:... references.')
+                        }
+
+                        withEnv([
+                            "DAY51_ACTION=${action}",
+                            "DAY51_KNOWN_GOOD_REF=${knownGoodRef}",
+                            "DAY51_CANDIDATE_REF=${candidateRef}",
+                            "DAY51_FAIL_SAFETY=${params.FAIL_SAFETY == true}"
+                        ]) {
+                            sh '''#!/usr/bin/env bash
 set -euo pipefail
 mkdir -p evidence
-args=("$ACTION" "$KNOWN_GOOD_REF")
-if [[ "$ACTION" == promote ]]; then
-    args+=("$CANDIDATE_REF")
-    if [[ "$FAIL_SAFETY" == true ]]; then args+=(--fail-safety); fi
+args=("$DAY51_ACTION" "$DAY51_KNOWN_GOOD_REF")
+if [[ "$DAY51_ACTION" == promote ]]; then
+    args+=("$DAY51_CANDIDATE_REF")
+    if [[ "$DAY51_FAIL_SAFETY" == true ]]; then args+=(--fail-safety); fi
 fi
 bash scripts/release.sh "${args[@]}" 2>&1 | tee evidence/release.log
 '''
+                        }
+                    }
                 }
             }
         }
