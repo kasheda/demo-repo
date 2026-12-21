@@ -1,0 +1,20 @@
+services:
+  backend:
+    image: "${BACKEND_IMAGE:?Set BACKEND_IMAGE to a digest reference}"
+    env_file: app.env
+    environment:
+      APP_ENV: "${DEPLOY_TARGET:?Set DEPLOY_TARGET}"
+      DEPLOY_TARGET: "${DEPLOY_TARGET:?Set DEPLOY_TARGET}"
+      FORCE_PRODLIKE_STABILITY_FAILURE: "${FORCE_PRODLIKE_SAFETY_FAILURE:-false}"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/ready').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+  gateway:
+    image: day51-gateway:lab
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:?Set GATEWAY_PORT}:80"

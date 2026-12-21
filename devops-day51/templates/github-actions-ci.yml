@@ -1,0 +1,25 @@
+name: Day 51 checks
+
+on:
+  push:
+    paths: [devops-day51/**, .github/workflows/day51-ci.yml]
+  pull_request:
+    paths: [devops-day51/**, .github/workflows/day51-ci.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - working-directory: devops-day51
+        run: |
+          node --check backend/app.js
+          bash -n scripts/publish.sh
+          bash -n scripts/release.sh
+          BACKEND_IMAGE=day51-backend:ci DEPLOY_TARGET=staging GATEWAY_PORT=8151 docker compose config --quiet

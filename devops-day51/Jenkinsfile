@@ -1,0 +1,40 @@
+pipeline {
+    agent any
+
+    options {
+        disableConcurrentBuilds()
+        timeout(time: 12, unit: 'MINUTES')
+    }
+
+    parameters {
+        choice(name: 'ACTION', choices: ['promote', 'bootstrap'], description: 'Select bootstrap only to seed the prodlike lab.')
+        string(name: 'KNOWN_GOOD_REF', defaultValue: '', trim: true, description: 'Published backend repository@sha256:… reference already running in prodlike, or the initial baseline for bootstrap.')
+        string(name: 'CANDIDATE_REF', defaultValue: '', trim: true, description: 'Published backend repository@sha256:… reference to promote.')
+        booleanParam(name: 'FAIL_SAFETY', defaultValue: false, description: 'Inject an HTTP 503 on the candidate prodlike safety endpoint.')
+    }
+
+    stages {
+        stage('Run Day 51 release') {
+            steps {
+                dir('devops-day51') {
+                    sh '''#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p evidence
+args=("$ACTION" "$KNOWN_GOOD_REF")
+if [[ "$ACTION" == promote ]]; then
+    args+=("$CANDIDATE_REF")
+    if [[ "$FAIL_SAFETY" == true ]]; then args+=(--fail-safety); fi
+fi
+bash scripts/release.sh "${args[@]}" 2>&1 | tee evidence/release.log
+'''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            archiveArtifacts artifacts: 'devops-day51/evidence/release.log', allowEmptyArchive: true
+        }
+    }
+}
