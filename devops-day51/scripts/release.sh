@@ -4,8 +4,11 @@ set -euo pipefail
 lab_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 
 usage() {
+  if [[ $# -gt 0 ]]; then
+    printf 'Invalid release input: %s\n' "$1" >&2
+  fi
   echo 'Usage: bash scripts/release.sh bootstrap <known-good-ref>' >&2
-  echo '       bash scripts/release.sh promote <known-good-ref> <candidate-ref> [--fail-safety]' >&2
+  echo '       bash scripts/release.sh promote <known-good-ref> <candidate-ref> [--fail-staging|--fail-safety]' >&2
   exit 2
 }
 
@@ -67,32 +70,47 @@ deploy() {
   verify_image "$target" "$image" && probe "$target" "$image" ready
 }
 
-[[ $# -ge 2 ]] || usage
+[[ $# -ge 2 ]] || usage 'Supply an action and KNOWN_GOOD_REF.'
 action=$1
 known_good=$2
-is_digest_ref "$known_good" || usage
+
+is_digest_ref "$known_good" ||
+  usage 'KNOWN_GOOD_REF must be a full repository@sha256:... reference.'
 
 case "$action" in
   bootstrap)
-    [[ $# == 2 ]] || usage
+    [[ $# == 2 ]] || usage 'Bootstrap takes only KNOWN_GOOD_REF.'
     docker pull "$known_good"
     deploy prodlike "$known_good" false
     safety_window prodlike "$known_good"
     printf 'release_status=baseline_ready ref=%s\n' "$known_good"
     ;;
+
   promote)
-        [[ $# == 3 || $# == 4 ]] ||
+    [[ $# == 3 || $# == 4 ]] ||
       usage 'Promote takes two image references and one optional failure flag.'
 
     candidate=$3
-    require_digest_ref KNOWN_GOOD_REF "$known_good"
-    require_digest_ref CANDIDATE_REF "$candidate"
+    is_digest_ref "$candidate" ||
+      usage 'CANDIDATE_REF must be a full repository@sha256:... reference.'
     [[ ${candidate##*@} != "${known_good##*@}" ]] ||
       usage 'CANDIDATE_REF must have a different digest from KNOWN_GOOD_REF.'
 
     inject_staging_failure=false
     inject_prodlike_failure=false
-        if ! deploy staging "$candidate" "$inject_staging_failure" ||
+    case "${4:-}" in
+      '') ;;
+      --fail-staging) inject_staging_failure=true ;;
+      --fail-safety) inject_prodlike_failure=true ;;
+      *) usage 'Use --fail-staging or --fail-safety.' ;;
+    esac
+
+    docker pull "$known_good"
+    verify_image prodlike "$known_good"
+    probe prodlike "$known_good" prodlike-safety
+    docker pull "$candidate"
+
+    if ! deploy staging "$candidate" "$inject_staging_failure" ||
        ! safety_window staging "$candidate"; then
       echo 'release_status=blocked_before_promotion' >&2
       exit 1
@@ -103,10 +121,22 @@ case "$action" in
       printf 'release_status=promoted ref=%s\n' "$candidate"
       exit 0
     fi
-    
-    case "${4:-}" in
-      '') ;;
-      --fail-staging) inject_staging_failure=true ;;
-      --fail-safety) inject_prodlike_failure=true ;;
-      *) usage 'Use --fail-staging or --fail-safety.' ;;
-    esac
+
+    recovery_start=$SECONDS
+    printf 'release_status=candidate_failed ref=%s\n' "$candidate" >&2
+
+    if deploy prodlike "$known_good" false &&
+       safety_window prodlike "$known_good"; then
+      printf 'release_status=recovered_previous ref=%s recovery_seconds=%s\n' \
+        "$known_good" "$((SECONDS - recovery_start))"
+      exit 1
+    fi
+
+    echo 'release_status=rollback_failed' >&2
+    exit 2
+    ;;
+
+  *)
+    usage 'ACTION must be bootstrap or promote.'
+    ;;
+esac
