@@ -14,11 +14,21 @@ is_digest_ref() {
 }
 
 stack() {
-  local target=$1 image=$2 inject_failure=$3 port=8151
+  local target=$1 image=$2 inject_failure=$3
+  local port=8151 staging_failure=false prodlike_failure=false
   shift 3
-  if [[ $target == prodlike ]]; then port=8152; fi
-  BACKEND_IMAGE="$image" DEPLOY_TARGET="$target" FORCE_PRODLIKE_SAFETY_FAILURE="$inject_failure" \
-    GATEWAY_PORT="$port" docker compose -f "$lab_dir/compose.yaml" -p "day51-$target" "$@"
+
+  if [[ $target == prodlike ]]; then
+    port=8152
+    prodlike_failure=$inject_failure
+  else
+    staging_failure=$inject_failure
+  fi
+
+  BACKEND_IMAGE="$image" DEPLOY_TARGET="$target" GATEWAY_PORT="$port" \
+    FORCE_STAGING_SAFETY_FAILURE="$staging_failure" \
+    FORCE_PRODLIKE_SAFETY_FAILURE="$prodlike_failure" \
+    docker compose -f "$lab_dir/compose.yaml" -p "day51-$target" "$@"
 }
 
 verify_image() {
@@ -71,35 +81,32 @@ case "$action" in
     printf 'release_status=baseline_ready ref=%s\n' "$known_good"
     ;;
   promote)
-    [[ $# == 3 || ( $# == 4 && $4 == --fail-safety ) ]] || usage
-    candidate=$3
-    is_digest_ref "$candidate" && [[ $candidate != "$known_good" ]] || usage
-    inject_failure=false
-    if [[ $# == 4 ]]; then inject_failure=true; fi
+        [[ $# == 3 || $# == 4 ]] ||
+      usage 'Promote takes two image references and one optional failure flag.'
 
-    docker pull "$known_good"
-    verify_image prodlike "$known_good"
-    probe prodlike "$known_good" prodlike-safety
-    docker pull "$candidate"
-    if ! deploy staging "$candidate" false || ! safety_window staging "$candidate"; then
+    candidate=$3
+    require_digest_ref KNOWN_GOOD_REF "$known_good"
+    require_digest_ref CANDIDATE_REF "$candidate"
+    [[ ${candidate##*@} != "${known_good##*@}" ]] ||
+      usage 'CANDIDATE_REF must have a different digest from KNOWN_GOOD_REF.'
+
+    inject_staging_failure=false
+    inject_prodlike_failure=false
+        if ! deploy staging "$candidate" "$inject_staging_failure" ||
+       ! safety_window staging "$candidate"; then
       echo 'release_status=blocked_before_promotion' >&2
       exit 1
     fi
 
-    if deploy prodlike "$candidate" "$inject_failure" && safety_window prodlike "$candidate"; then
+    if deploy prodlike "$candidate" "$inject_prodlike_failure" &&
+       safety_window prodlike "$candidate"; then
       printf 'release_status=promoted ref=%s\n' "$candidate"
       exit 0
     fi
-
-    recovery_start=$SECONDS
-    printf 'release_status=candidate_failed ref=%s\n' "$candidate" >&2
-    if deploy prodlike "$known_good" false && safety_window prodlike "$known_good"; then
-      printf 'release_status=recovered_previous ref=%s recovery_seconds=%s\n' \
-        "$known_good" "$((SECONDS - recovery_start))"
-      exit 1
-    fi
-    echo 'release_status=rollback_failed' >&2
-    exit 2
-    ;;
-  *) usage ;;
-esac
+    
+    case "${4:-}" in
+      '') ;;
+      --fail-staging) inject_staging_failure=true ;;
+      --fail-safety) inject_prodlike_failure=true ;;
+      *) usage 'Use --fail-staging or --fail-safety.' ;;
+    esac

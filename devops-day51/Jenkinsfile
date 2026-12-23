@@ -11,6 +11,7 @@ pipeline {
         string(name: 'KNOWN_GOOD_REF', defaultValue: '', trim: true, description: 'Published backend repository@sha256:… reference already running in prodlike, or the initial baseline for bootstrap.')
         string(name: 'CANDIDATE_REF', defaultValue: '', trim: true, description: 'Published backend repository@sha256:… reference to promote.')
         booleanParam(name: 'FAIL_SAFETY', defaultValue: false, description: 'Inject an HTTP 503 on the candidate prodlike safety endpoint.')
+        booleanParam(name: 'FAIL_STAGING_SAFETY', defaultValue: false, description: 'Fail the staging safety check before promotion.')
     }
 
     stages {
@@ -25,12 +26,15 @@ pipeline {
                         if (!knownGoodRef || (action == 'promote' && !candidateRef)) {
                             error('Use Build with Parameters. For bootstrap, supply KNOWN_GOOD_REF. For promote, supply KNOWN_GOOD_REF and CANDIDATE_REF. Use full repository@sha256:... references.')
                         }
-
+                        if (params.FAIL_STAGING_SAFETY == true && params.FAIL_SAFETY == true) {
+    error('Select one failure drill at a time.')
+}
                         withEnv([
                             "DAY51_ACTION=${action}",
                             "DAY51_KNOWN_GOOD_REF=${knownGoodRef}",
                             "DAY51_CANDIDATE_REF=${candidateRef}",
-                            "DAY51_FAIL_SAFETY=${params.FAIL_SAFETY == true}"
+                            "DAY51_FAIL_SAFETY=${params.FAIL_SAFETY == true}",
+                            "DAY51_FAIL_STAGING_SAFETY=${params.FAIL_STAGING_SAFETY == true}"
                         ]) {
                             sh '''#!/usr/bin/env bash
 set -euo pipefail
@@ -38,7 +42,11 @@ mkdir -p evidence
 args=("$DAY51_ACTION" "$DAY51_KNOWN_GOOD_REF")
 if [[ "$DAY51_ACTION" == promote ]]; then
     args+=("$DAY51_CANDIDATE_REF")
-    if [[ "$DAY51_FAIL_SAFETY" == true ]]; then args+=(--fail-safety); fi
+    if [[ "$DAY51_FAIL_STAGING_SAFETY" == true ]]; then
+        args+=(--fail-staging)
+    elif [[ "$DAY51_FAIL_SAFETY" == true ]]; then
+        args+=(--fail-safety)
+    fi
 fi
 bash scripts/release.sh "${args[@]}" 2>&1 | tee evidence/release.log
 '''

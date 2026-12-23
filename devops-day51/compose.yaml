@@ -5,6 +5,7 @@ services:
     environment:
       APP_ENV: "${DEPLOY_TARGET:?Set DEPLOY_TARGET}"
       DEPLOY_TARGET: "${DEPLOY_TARGET:?Set DEPLOY_TARGET}"
+      FORCE_STABILITY_FAILURE: "${FORCE_STAGING_SAFETY_FAILURE:-false}"
       FORCE_PRODLIKE_STABILITY_FAILURE: "${FORCE_PRODLIKE_SAFETY_FAILURE:-false}"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/ready').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1))"]
